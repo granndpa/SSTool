@@ -1,5 +1,5 @@
 <#
-    Mod analyzer 0.21.0, part of SSTool.
+    Mod analyzer 0.22.0, part of SSTool.
     Checks the mods of a running Minecraft game, or of a folder.
 
     It only reads files. It gets its list from our server and tells it nothing about this PC.
@@ -702,8 +702,6 @@ namespace SSTool.Engine
 {
     using System;
     using System.Collections.Generic;
-    using System.IO;
-    using System.IO.Compression;
     using System.Linq;
     using System.Text;
     using System.Text.RegularExpressions;
@@ -832,14 +830,6 @@ namespace SSTool.Engine
         public Dictionary<string, HashSet<string>> GameActions;
 
         private static Regex Form(string pattern) { return new Regex(pattern, RegexOptions.CultureInvariant); }
-
-        /// <summary>Opens the packed list build.ps1 makes. Packing only keeps the names out of plain sight, it's no protection.</summary>
-        public static SignatureSet Open(string packed)
-        {
-            byte[] data = Convert.FromBase64String(packed);
-            for (int i = 0; i < data.Length; i++) data[i] ^= (byte)(i * 31 + 90);
-            using (var reader = new StreamReader(new DeflateStream(new MemoryStream(data), CompressionMode.Decompress), Encoding.UTF8)) return Parse(reader.ReadToEnd());
-        }
 
         public static SignatureSet Parse(string json)
         {
@@ -1186,7 +1176,7 @@ namespace SSTool.Engine
                 {
                     ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
                     var request = (HttpWebRequest)WebRequest.Create(address);
-                    request.UserAgent = "SSTool-ModAnalyzer";
+                    request.UserAgent = "SSTool";
                     request.Timeout = request.ReadWriteTimeout = 15000;
                     using (WebResponse response = request.GetResponse())
                     using (var reader = new StreamReader(response.GetResponseStream(), Encoding.ASCII))
@@ -1198,7 +1188,7 @@ namespace SSTool.Engine
                 catch (Exception e)
                 {
                     if (!(e is WebException || e is IOException || e is FormatException || e is InvalidDataException)) throw;
-                    if (i == Tries) throw new InvalidOperationException("Nothing was checked, our server can't be reached. Look at the internet and the hosts file.", e);
+                    if (i == Tries) throw new InvalidOperationException("Our server can't be reached, so cheats weren't checked. Look at the internet and the hosts file.", e);
                     Thread.Sleep(1000);
                 }
         }
@@ -3007,7 +2997,7 @@ function Write-Title {
     if ($live) { Clear-Host }
     Write-Host ''
     Write-Host "  $tool" -ForegroundColor White -NoNewline
-    Write-Host ' 0.21.0' -ForegroundColor DarkGray
+    Write-Host ' 0.22.0' -ForegroundColor DarkGray
 }
 
 # One line inside a card, with the colored edge in front.
