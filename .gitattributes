@@ -1,0 +1,2 @@
+# Same bytes for everyone who downloads a script
+*.ps1 -text
