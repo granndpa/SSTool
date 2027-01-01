@@ -1,8 +1,9 @@
 <#
-    Mod analyzer 0.20.2, part of SSTool.
+    Mod analyzer 0.21.0, part of SSTool.
     Checks the mods of a running Minecraft game, or of a folder.
 
-    It only reads files. It sends file hashes, and the names and versions of mods it does not know, to Modrinth. Nothing else.
+    It only reads files. It gets its list from our server and tells it nothing about this PC.
+    It sends file hashes, and the names and versions of mods it does not know, to Modrinth. Nothing else.
     Results are hints, not proof for a ban.
 
     Run it:   powershell -ExecutionPolicy Bypass -File ModAnalyzer.ps1
@@ -13,7 +14,8 @@ param(
     [int]$GamePid,      # check this running game and don't ask
     [string]$Report,    # also save the report here
     [switch]$Offline,   # don't ask Modrinth
-    [switch]$NoPause    # close at the end
+    [switch]$NoPause,   # close at the end
+    [string]$Server = 'https://sstool-codes.noplayingor.workers.dev'
 )
 
 $tool = 'Mod Analyzer'
@@ -713,7 +715,7 @@ namespace SSTool.Engine
         private const string LookAlikeFrom = "\u0430\u0441\u0435\u043E\u0440\u0445\u0443\u0456\u0455\u0458\u0501\u04BB\u04CF\u043F\u0410\u0412\u0421\u0415\u041D\u0406\u0408\u041A\u041C\u041E\u0420\u0405\u0422\u0425\u0423\u03B1\u03BF\u03B5\u03C1\u03BD\u03B9\u03BA\u03C4";
         private const string LookAlikeTo = "aceopxyisjdhlnABCEHIJKMOPSTXYaoepvikt";
 
-        /// <summary>The word in one fixed form, so "Auto Crystal", "auto_crystal" and "Aut0Cryst4l" are equal.</summary>
+        /// <summary>The word in one fixed form, so "Good Name", "good_name" and "G00dN4me" are equal.</summary>
         public string Key;
         /// <summary>True when it was written with look-alike characters.</summary>
         public bool Disguised;
@@ -731,7 +733,7 @@ namespace SSTool.Engine
                 disguised = true;
             }
             var key = new StringBuilder(plain.Length);
-            foreach (char original in plain.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9')) // AutoCrystal2
+            foreach (char original in plain.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9')) // GoodName2
             {
                 int lookAlike = LookAlikeFrom.IndexOf(original);
                 char c = lookAlike >= 0 ? LookAlikeTo[lookAlike] : original;
@@ -812,15 +814,13 @@ namespace SSTool.Engine
     }
 
     /// <summary>The lists the rules use. Sources are in signatures/SOURCES.md.</summary>
-    public sealed class SignatureSet
+    public partial class SignatureSet
     {
         public int Version;
         /// <summary>Folded word to the name shown to people.</summary>
         public Dictionary<string, string> Features;
         public List<ClientSignature> Clients;
 
-        /// <summary>Does this line name a website of a client?</summary>
-        public bool IsHost(string line) { return Clients.Any(c => c.Hosts.Any(h => line.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0)); }
         public List<ServerRule> ServerRules;
         public List<ModSettings> ModSettings;
         public List<KnownProgram> Programs;
@@ -846,7 +846,7 @@ namespace SSTool.Engine
             object file = Json.Parse(json);
             var real = (Dictionary<string, object>)Json.Get(file, "realPackages");
             var actions = (Dictionary<string, object>)Json.Get(file, "gameActions");
-            return new SignatureSet
+            var list = new SignatureSet
             {
                 Version = (int)Json.Get(file, "version"),
                 Features = Json.Strings(file, "features").ToDictionary(f => FoldedWord.Fold(f).Key),
@@ -863,6 +863,8 @@ namespace SSTool.Engine
                 Obfuscators = Json.Strings(file, "obfuscators"),
                 GameActions = actions.Keys.ToDictionary(a => a, a => new HashSet<string>(Json.Strings(actions, a)))
             };
+            list.Index();
+            return list;
         }
 
         /// <summary>The same list with our own signs in it, which only the server has. They take the place of the client with that name.</summary>
@@ -871,6 +873,7 @@ namespace SSTool.Engine
             List<ClientSignature> more = ReadClients(Json.Parse(own));
             var all = (SignatureSet)MemberwiseClone();
             all.Clients = Clients.Where(c => !more.Any(m => m.Name == c.Name)).Concat(more).ToList();
+            all.Index();
             return all;
         }
 
@@ -1027,6 +1030,333 @@ namespace SSTool.Engine
                 if (text.Length == 0 || (parts[0] == "127.0.0.1" || parts[0] == "::1") && parts.Skip(1).All(p => p.Equals("localhost", StringComparison.OrdinalIgnoreCase))) continue;
                 yield return text;
             }
+        }
+    }
+}
+
+namespace SSTool.Engine
+{
+    using System;
+    using System.Collections.Generic;
+    using System.IO;
+    using System.Linq;
+    using System.Text;
+
+    /// <summary>What a text in the list stands for.</summary>
+    public enum SignKind { Feature, Id, Package, Text, Host, Trace, Rule, Settings, Real, Library, Obfuscator, Attack, Turn, Move }
+
+    /// <summary>One line of the list. Group is the number of the client or rule, Order its place there, Value what to show.</summary>
+    public sealed class Sign
+    {
+        public static readonly List<Sign> None = new List<Sign>();
+        public SignKind Kind;
+        public string Text, Value;
+        public int Group, Order;
+    }
+
+    /// <summary>How the mod rules ask the list. SignatureSet knows the texts themselves, PrintSet only their fingerprints.</summary>
+    public partial class SignatureSet
+    {
+        public const int ShortestInProgram = 9;
+        private Dictionary<string, List<Sign>>[] _index;
+
+        /// <summary>The lines with exactly this text. Packages end with a slash, obfuscators and traces are in small letters.</summary>
+        public virtual List<Sign> Find(SignKind kind, string text)
+        {
+            List<Sign> found;
+            return _index[(int)kind].TryGetValue(text, out found) ? found : Sign.None;
+        }
+
+        public bool Has(SignKind kind, string text) { return Find(kind, text).Count > 0; }
+
+        /// <summary>The lines that fit one of the folders this class is in.</summary>
+        public IEnumerable<Sign> FindFolders(SignKind kind, string name)
+        {
+            for (int i = name.IndexOf('/'); i >= 0; i = name.IndexOf('/', i + 1))
+                foreach (Sign sign in Find(kind, name.Substring(0, i + 1))) yield return sign;
+        }
+
+        private void Index()
+        {
+            _index = Enum.GetValues(typeof(SignKind)).Cast<SignKind>().Select(k => new Dictionary<string, List<Sign>>()).ToArray();
+            foreach (Sign sign in AllSigns())
+            {
+                List<Sign> same;
+                if (!_index[(int)sign.Kind].TryGetValue(sign.Text, out same)) _index[(int)sign.Kind][sign.Text] = same = new List<Sign>();
+                same.Add(sign);
+            }
+        }
+
+        public IEnumerable<Sign> AllSigns()
+        {
+            return Features.Select(f => new Sign { Kind = SignKind.Feature, Text = f.Key, Value = f.Value })
+                .Concat(Clients.SelectMany((c, i) => Lines(SignKind.Id, i, c.Ids, c.Name).Concat(Lines(SignKind.Package, i, c.Packages, c.Name)).Concat(Lines(SignKind.Text, i, c.Texts, c.Name)).Concat(Lines(SignKind.Host, i, c.Hosts, ""))
+                    .Concat(c.Traces.Select((t, n) => new Sign { Kind = SignKind.Trace, Group = i, Order = n, Text = t.Split('/')[0].ToLowerInvariant(), Value = c.Name + "\n" + t }))))
+                .Concat(ServerRules.SelectMany((r, i) => Lines(SignKind.Rule, i, r.Ids, r.Why)))
+                .Concat(ModSettings.SelectMany((m, i) => Lines(SignKind.Settings, i, new[] { m.Id }, m.File + "\n" + string.Join("\n", m.Cheats.Select(c => c.Key + "=" + c.Value)))))
+                .Concat(RealPackages.SelectMany((r, i) => Lines(SignKind.Real, i, new[] { r.Key }, string.Join("\n", r.Value))))
+                .Concat(Lines(SignKind.Library, 0, CodeLibraries, ""))
+                .Concat(Obfuscators.Select((o, i) => new Sign { Kind = SignKind.Obfuscator, Group = i, Text = o, Value = o }))
+                .Concat(Lines(SignKind.Attack, 0, GameActions["attack"], "")).Concat(Lines(SignKind.Turn, 0, GameActions["turn"], "")).Concat(Lines(SignKind.Move, 0, GameActions["move"], ""));
+        }
+
+        private static IEnumerable<Sign> Lines(SignKind kind, int group, IEnumerable<string> texts, string value)
+        {
+            return texts.Select((t, i) => new Sign { Kind = kind, Group = group, Order = i, Text = t, Value = value });
+        }
+
+        /// <summary>The settings file to look at for this mod.</summary>
+        public IEnumerable<ModSettings> SettingsOf(string modId)
+        {
+            return Find(SignKind.Settings, modId).Select(s => s.Value.Split('\n')).Select(l => new ModSettings { Id = modId, File = l[0], Cheats = l.Skip(1).Select(c => c.Split(new[] { '=' }, 2)).ToDictionary(c => c[0], c => c[1]) });
+        }
+
+        /// <summary>Does this line name a website of a client?</summary>
+        public virtual bool IsHost(string line) { return Clients.Any(c => c.Hosts.Any(h => line.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0)); }
+
+        /// <summary>Texts of clients that a program or DLL has.</summary>
+        public virtual HashSet<string> TextsInside(List<byte[]> files) { return TextsIn(files, Clients.SelectMany(c => c.Texts)); }
+
+        public virtual List<string> ObfuscatorsIn(IEnumerable<string> classes, IEnumerable<string> texts)
+        {
+            return Obfuscators.Where(o => classes.Any(c => c.IndexOf(o, StringComparison.OrdinalIgnoreCase) >= 0) || texts.Any(t => t.IndexOf(o + " obfuscator", StringComparison.OrdinalIgnoreCase) >= 0)).ToList();
+        }
+
+        public virtual int ClientsWithTraces { get { return Clients.Count(c => c.Traces.Count > 0); } }
+
+        /// <summary>The clients worth looking for, with their traces.</summary>
+        public virtual List<ClientSignature> TracesIn(Dictionary<string, string> places) { return Clients.Where(c => c.Traces.Count > 0).ToList(); }
+
+        /// <summary>The texts that are in one of these files. One pass per file, by the first four letters.</summary>
+        public static HashSet<string> TextsIn(List<byte[]> files, IEnumerable<string> texts)
+        {
+            var found = new HashSet<string>();
+            if (files.Count == 0) return found;
+            Dictionary<int, KeyValuePair<string, byte[]>[]> starts = texts.Where(t => t.Length >= ShortestInProgram).Distinct().Select(t => new KeyValuePair<string, byte[]>(t, Encoding.UTF8.GetBytes(t)))
+                .GroupBy(t => BitConverter.ToInt32(t.Value, 0)).ToDictionary(g => g.Key, g => g.ToArray());
+            foreach (byte[] file in files)
+                for (int i = 0; i + 4 <= file.Length; i++)
+                {
+                    KeyValuePair<string, byte[]>[] candidates;
+                    if (!starts.TryGetValue(file[i] | file[i + 1] << 8 | file[i + 2] << 16 | file[i + 3] << 24, out candidates)) continue;
+                    foreach (KeyValuePair<string, byte[]> text in candidates)
+                    {
+                        int k = 4;
+                        while (k < text.Value.Length && i + k < file.Length && file[i + k] == text.Value[k]) k++;
+                        if (k == text.Value.Length) found.Add(text.Key);
+                    }
+                }
+            return found;
+        }
+    }
+}
+
+namespace SSTool.Engine
+{
+    using System;
+    using System.Collections.Generic;
+    using System.IO;
+    using System.Linq;
+    using System.Net;
+    using System.Security.Cryptography;
+    using System.Text;
+    using System.Threading;
+
+    /// <summary>The list as fingerprints. It can tell if a text is on the list, but not what is on it.</summary>
+    public sealed class PrintSet : SignatureSet
+    {
+        public const int Format = 1, SaltSize = 16;
+        private const int Tries = 3, MostBytes = 4 << 20;
+
+        private sealed class Entry { public int Group, Order; public byte[] Value; }
+
+        private readonly byte[] _salt;
+        private readonly uint _seed;
+        /// <summary>A quick first look, because nearly every text of a mod is not on the list.</summary>
+        private readonly uint[] _maybe = new uint[1 << 19];
+        private readonly Dictionary<ulong, List<Entry>> _entries = new Dictionary<ulong, List<Entry>>();
+        private readonly Dictionary<int, List<int>> _starts = new Dictionary<int, List<int>>();
+        private readonly List<int> _obfuscatorSizes = new List<int>();
+        private readonly int _traces;
+
+        public static PrintSet Download(string address)
+        {
+            for (int i = 1; ; i++)
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                    var request = (HttpWebRequest)WebRequest.Create(address);
+                    request.UserAgent = "SSTool-ModAnalyzer";
+                    request.Timeout = request.ReadWriteTimeout = 15000;
+                    using (WebResponse response = request.GetResponse())
+                    using (var reader = new StreamReader(response.GetResponseStream(), Encoding.ASCII))
+                    {
+                        if (response.ContentLength > MostBytes) throw new InvalidDataException();
+                        return new PrintSet(Convert.FromBase64String(reader.ReadToEnd()));
+                    }
+                }
+                catch (Exception e)
+                {
+                    if (!(e is WebException || e is IOException || e is FormatException || e is InvalidDataException)) throw;
+                    if (i == Tries) throw new InvalidOperationException("Nothing was checked, our server can't be reached. Look at the internet and the hosts file.", e);
+                    Thread.Sleep(1000);
+                }
+        }
+
+        public PrintSet(byte[] data)
+        {
+            using (var reader = new BinaryReader(new MemoryStream(data)))
+            {
+                if (reader.ReadInt32() != Format) throw new InvalidDataException("Another format of the list");
+                Version = reader.ReadInt32();
+                _salt = reader.ReadBytes(SaltSize);
+                _seed = BitConverter.ToUInt32(_salt, 0);
+                Clients = new List<ClientSignature>();
+                for (int i = reader.ReadUInt16(); i > 0; i--)
+                {
+                    byte about = reader.ReadByte();
+                    Clients.Add(new ClientSignature { Name = "", Weak = (about & 1) != 0, Needs = about >> 1, Files = new List<System.Text.RegularExpressions.Regex>() });
+                }
+                _traces = reader.ReadUInt16();
+                for (int i = reader.ReadByte(); i > 0; i--) _obfuscatorSizes.Add(reader.ReadByte());
+                for (int i = reader.ReadUInt16(); i > 0; i--)
+                {
+                    int start = reader.ReadInt32(), size = reader.ReadUInt16();
+                    List<int> sizes;
+                    if (!_starts.TryGetValue(start, out sizes)) _starts[start] = sizes = new List<int>();
+                    sizes.Add(size);
+                }
+                for (int i = reader.ReadInt32(); i > 0; i--)
+                {
+                    int quick = reader.ReadInt32();
+                    _maybe[quick >> 5] |= 1u << (quick & 31);
+                    ulong id = reader.ReadUInt64();
+                    List<Entry> same;
+                    if (!_entries.TryGetValue(id, out same)) _entries[id] = same = new List<Entry>();
+                    var entry = new Entry { Group = reader.ReadUInt16(), Order = reader.ReadUInt16() };
+                    entry.Value = reader.ReadBytes(reader.ReadUInt16());
+                    same.Add(entry);
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------- Fingerprints, PrintWriter makes them with the same functions
+
+        /// <summary>24 bits. Good enough to drop a text, never to accept one.</summary>
+        public static int Quick(uint seed, SignKind kind, string text, int from, int length)
+        {
+            uint hash = seed ^ ((uint)kind + 1) * 0x9E3779B1;
+            for (int i = from; i < from + length; i++) hash = (hash ^ text[i]) * 16777619;
+            return Mix(hash);
+        }
+
+        /// <summary>The same for the first bytes of a text in a program.</summary>
+        public static int QuickStart(uint seed, byte[] data, int from)
+        {
+            uint hash = ~seed;
+            for (int i = from; i < from + ShortestInProgram; i++) hash = (hash ^ data[i]) * 16777619;
+            return Mix(hash);
+        }
+
+        private static int Mix(uint hash)
+        {
+            hash ^= hash >> 15;
+            hash *= 0x85EBCA6B;
+            return (int)((hash ^ hash >> 13) & 0xFFFFFF);
+        }
+
+        public static byte[] Full(byte[] salt, SignKind kind, string text)
+        {
+            using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(salt.Concat(new[] { (byte)kind }).Concat(Encoding.UTF8.GetBytes(text)).ToArray());
+        }
+
+        /// <summary>Hides or opens a value. The key comes from the text itself, so only who has the text can read it.</summary>
+        public static byte[] Cover(byte[] full, int group, int order, byte[] value)
+        {
+            var result = new byte[value.Length];
+            using (SHA256 sha = SHA256.Create())
+                for (int block = 0; block * 32 < value.Length; block++)
+                {
+                    byte[] key = sha.ComputeHash(full.Concat(BitConverter.GetBytes(group)).Concat(BitConverter.GetBytes(order)).Concat(BitConverter.GetBytes(block)).ToArray());
+                    for (int i = block * 32; i < value.Length && i < block * 32 + 32; i++) result[i] = (byte)(value[i] ^ key[i % 32]);
+                }
+            return result;
+        }
+
+        private bool Maybe(SignKind kind, string text, int from, int length)
+        {
+            int quick = Quick(_seed, kind, text, from, length);
+            return (_maybe[quick >> 5] & 1u << (quick & 31)) != 0;
+        }
+
+        // ---------------------------------------------------------------- The questions of the rules
+
+        public override List<Sign> Find(SignKind kind, string text)
+        {
+            if (!Maybe(kind, text, 0, text.Length)) return Sign.None;
+            byte[] full = Full(_salt, kind, text);
+            List<Entry> found;
+            if (!_entries.TryGetValue(BitConverter.ToUInt64(full, 0), out found)) return Sign.None;
+            List<Sign> signs = found.Select(e => new Sign { Kind = kind, Text = text, Group = e.Group, Order = e.Order, Value = Encoding.UTF8.GetString(Cover(full, e.Group, e.Order, e.Value)) }).ToList();
+            if (kind == SignKind.Id || kind == SignKind.Package || kind == SignKind.Text) foreach (Sign sign in signs) Clients[sign.Group].Name = sign.Value; // from now on it has one
+            return signs;
+        }
+
+        /// <summary>Lines of a hosts file have whole names of websites.</summary>
+        public override bool IsHost(string line)
+        {
+            foreach (string word in line.ToLowerInvariant().Split(' ', '\t'))
+                for (int i = 0; i >= 0 && i < word.Length; i = word.IndexOf('.', i) + 1)
+                {
+                    if (Has(SignKind.Host, word.Substring(i))) return true;
+                    if (word.IndexOf('.', i) < 0) break;
+                }
+            return false;
+        }
+
+        public override HashSet<string> TextsInside(List<byte[]> files)
+        {
+            var found = new HashSet<string>();
+            foreach (byte[] file in files)
+                for (int i = 0; i + ShortestInProgram <= file.Length; i++)
+                {
+                    List<int> sizes;
+                    if (!_starts.TryGetValue(QuickStart(_seed, file, i), out sizes)) continue;
+                    foreach (string text in sizes.Where(s => i + s <= file.Length).Select(s => Encoding.UTF8.GetString(file, i, s))) if (Has(SignKind.Text, text)) found.Add(text);
+                }
+            return found;
+        }
+
+        public override List<string> ObfuscatorsIn(IEnumerable<string> classes, IEnumerable<string> texts)
+        {
+            const string After = " obfuscator";
+            var found = new SortedDictionary<int, string>();
+            Action<string, int, int> look = (text, from, size) => { if (Maybe(SignKind.Obfuscator, text, from, size)) foreach (Sign sign in Find(SignKind.Obfuscator, text.Substring(from, size))) found[sign.Group] = sign.Value; };
+            foreach (string name in classes.Select(c => c.ToLowerInvariant()))
+                foreach (int size in _obfuscatorSizes)
+                    for (int i = 0; i + size <= name.Length; i++) look(name, i, size);
+            foreach (string text in texts)
+                for (int i = text.IndexOf(After, StringComparison.OrdinalIgnoreCase); i >= 0; i = text.IndexOf(After, i + 1, StringComparison.OrdinalIgnoreCase))
+                {
+                    string before = text.Substring(0, i).ToLowerInvariant();
+                    foreach (int size in _obfuscatorSizes.Where(s => s <= before.Length)) look(before, before.Length - size, size);
+                }
+            return found.Values.ToList();
+        }
+
+        public override int ClientsWithTraces { get { return _traces; } }
+
+        public override List<ClientSignature> TracesIn(Dictionary<string, string> places)
+        {
+            var signs = new List<Sign>();
+            foreach (KeyValuePair<string, string> place in places.Where(p => !string.IsNullOrEmpty(p.Value)))
+                try
+                {
+                    foreach (FileSystemInfo item in new DirectoryInfo(place.Value).EnumerateFileSystemInfos()) signs.AddRange(Find(SignKind.Trace, (place.Key + ":" + item.Name).ToLowerInvariant()));
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            return signs.GroupBy(s => s.Group).OrderBy(g => g.Key).Select(g => new ClientSignature { Name = g.First().Value.Split('\n')[0], Traces = g.OrderBy(s => s.Order).Select(s => s.Value.Split('\n')[1]).ToList() }).ToList();
         }
     }
 }
@@ -1203,7 +1533,7 @@ namespace SSTool.Engine
         public string Path;
         public string Name;
         public string Parent;
-        /// <summary>Text written in the code, such as "Kill Aura".</summary>
+        /// <summary>Text written in the code, such as "Good Name".</summary>
         public List<string> Strings;
         /// <summary>Every piece of text in the class file, including names of classes and methods it uses.</summary>
         public HashSet<string> AllText;
@@ -1734,7 +2064,6 @@ namespace SSTool.Engine
     using System.Collections.Generic;
     using System.Globalization;
     using System.Linq;
-    using System.Text;
     using System.Text.RegularExpressions;
 
     /// <summary>What Modrinth said about one mod file.</summary>
@@ -1754,8 +2083,8 @@ namespace SSTool.Engine
         private readonly JarContent _jar;
         private readonly List<JarLayer> _layers;
         private readonly List<ClassInfo> _classes;
-        /// <summary>Texts of clients that a program or DLL inside the jar has.</summary>
-        private readonly HashSet<string> _programTexts;
+        /// <summary>Functions and texts of clients that a program or DLL inside the jar has.</summary>
+        private readonly HashSet<string> _programTexts, _clientTexts;
         private readonly List<Finding> _findings = new List<Finding>();
 
         private ModRules(SignatureSet signatures, JarContent jar, HashSet<string> trustedLayers)
@@ -1765,7 +2094,8 @@ namespace SSTool.Engine
             _layers = jar.Layers.Where(l => l.Depth == 0 || !trustedLayers.Contains(l.Sha512)).ToList();
             _classes = _layers.SelectMany(l => l.Classes).ToList();
             List<byte[]> programs = _layers.SelectMany(l => l.Programs.Values).ToList();
-            _programTexts = programs.Count == 0 ? new HashSet<string>() : TextsIn(programs, signatures.Clients.SelectMany(c => c.Texts).Concat(HidesWindow).Concat(Clicks));
+            _programTexts = SignatureSet.TextsIn(programs, HidesWindow.Concat(Clicks));
+            _clientTexts = programs.Count == 0 ? new HashSet<string>() : signatures.TextsInside(programs);
         }
 
         /// <param name="trustedLayers">SHA-512 of nested jars that are published mods themselves.</param>
@@ -1805,9 +2135,8 @@ namespace SSTool.Engine
 
         private void CheckServerRules()
         {
-            HashSet<string> ids = _jar.Root.Metadata.Ids;
-            foreach (ServerRule rule in _signatures.ServerRules)
-                AddIfAny(Verdict.ServerRules, Category.Disallowed, "Many servers forbid this mod", "It's a normal mod, so check your server's rules.", rule.Ids.Where(ids.Contains).Select(i => rule.Why));
+            foreach (IGrouping<int, Sign> rule in _jar.Root.Metadata.Ids.SelectMany(i => _signatures.Find(SignKind.Rule, i)).GroupBy(s => s.Group).OrderBy(g => g.Key))
+                Add(Verdict.ServerRules, Category.Disallowed, "Many servers forbid this mod", "It's a normal mod, so check your server's rules.", rule.Select(s => s.Value));
         }
 
         private void CheckClients()
@@ -1821,21 +2150,26 @@ namespace SSTool.Engine
 
         private void NameClients()
         {
-            foreach (ClientSignature client in _signatures.Clients)
+            ILookup<int, string> ids = _jar.Layers.SelectMany(l => l.Metadata.Ids).Distinct().SelectMany(i => _signatures.Find(SignKind.Id, i)).ToLookup(s => s.Group, s => s.Text);
+            ILookup<int, ClassInfo> packages = ClassesOfClients();
+            ILookup<int, Sign> texts = TextsOfClients();
+            for (int i = 0; i < _signatures.Clients.Count; i++)
             {
+                ClientSignature client = _signatures.Clients[i];
+                if (client.Classes == null && client.Files.Count == 0 && !ids.Contains(i) && !packages.Contains(i) && !texts.Contains(i)) continue;
                 var signs = new List<List<string>>
                 {
-                    _jar.Layers.SelectMany(l => l.Metadata.Ids).Where(client.Ids.Contains).Distinct().Select(i => "Mod id: " + i).ToList(),
-                    _jar.Classes.Where(c => client.Packages.Any(p => Starts(c.Name, p)) || IsWhole(client.Classes, c.Name)).Take(5).Select(c => "Class: " + c.Path).ToList(),
+                    ids[i].Select(d => "Mod id: " + d).ToList(),
+                    (client.Classes == null ? packages[i] : _jar.Classes.Where(c => packages[i].Contains(c) || IsWhole(client.Classes, c.Name))).Take(5).Select(c => "Class: " + c.Path).ToList(),
                     _jar.Layers.Select(l => FilesOf(client, l)).FirstOrDefault(f => f.Count > 0) ?? new List<string>(),
-                    TextsOf(client)
+                    TextsOf(client, texts[i])
                 };
                 // A renamed copy keeps the sentences of its menu.
                 bool own = !client.Untested && signs[3].Count >= ManyTexts;
                 signs.RemoveAll(s => s.Count == 0);
                 IEnumerable<string> proof = signs.SelectMany(s => s);
                 // An addon names a few classes of a client, only the client itself has this many.
-                bool many = !client.Weak && _jar.Classes.Count(c => client.Packages.Any(p => Starts(c.Name, p))) >= ManyClasses;
+                bool many = !client.Weak && packages[i].Count() >= ManyClasses;
                 if (signs.Count > 1 || many || own) Add(Verdict.Detected, Category.Cheat, (client.Name.StartsWith("Unknown", StringComparison.Ordinal) ? "" : "Known cheat client: ") + client.Name, "Several separate signs in this file belong to this cheat client.", proof);
                 else if (!client.Weak) AddIfAny(Verdict.Suspicious, Category.Cheat, "One sign of " + client.Name, "A copy or an addon of this cheat client can have it too.", proof);
             }
@@ -1848,14 +2182,42 @@ namespace SSTool.Engine
             return found.Count == client.Files.Count ? found.Select(f => "File: " + layer.Shown(f)).ToList() : new List<string>();
         }
 
-        private List<string> TextsOf(ClientSignature client)
+        private ILookup<int, ClassInfo> ClassesOfClients()
         {
-            if (client.Texts.Count == 0) return new List<string>();
-            List<string> found = client.Texts.Where(t => _jar.Classes.Any(c => c.AllText.Contains(t)) || _programTexts.Contains(t) || t.IndexOf('.') > 0 && _jar.Layers.Any(l => l.Files.Any(f => f == t || f.EndsWith("/" + t, StringComparison.Ordinal)))).ToList();
+            var known = new Dictionary<string, List<int>>(); // most classes share their folder with others
+            var found = new List<KeyValuePair<int, ClassInfo>>();
+            foreach (ClassInfo info in _jar.Classes)
+            {
+                string folder = info.Name.Substring(0, info.Name.LastIndexOf('/') + 1);
+                List<int> clients;
+                if (!known.TryGetValue(folder, out clients)) known[folder] = clients = _signatures.FindFolders(SignKind.Package, folder).Select(s => s.Group).Distinct().ToList();
+                found.AddRange(clients.Select(c => new KeyValuePair<int, ClassInfo>(c, info)));
+            }
+            return found.ToLookup(f => f.Key, f => f.Value);
+        }
+
+        private ILookup<int, Sign> TextsOfClients()
+        {
+            var found = new Dictionary<string, List<Sign>>();
+            Action<string> look = text => { List<Sign> signs = _signatures.Find(SignKind.Text, text); if (signs.Count > 0) found[text] = signs; };
+            foreach (ClassInfo info in _jar.Classes) foreach (string text in info.AllText) look(text);
+            foreach (string text in _clientTexts) look(text);
+            foreach (string file in _jar.Layers.SelectMany(l => l.Files))
+                for (int i = 0; i < file.Length; i = file.IndexOf('/', i) + 1)
+                {
+                    if (file.IndexOf('.', i) > i) look(file.Substring(i));
+                    if (file.IndexOf('/', i) < 0) break;
+                }
+            return found.Values.SelectMany(s => s).ToLookup(s => s.Group);
+        }
+
+        private static List<string> TextsOf(ClientSignature client, IEnumerable<Sign> signs)
+        {
+            List<string> found = signs.OrderBy(s => s.Order).Select(s => s.Text).Distinct().ToList();
             return found.Count >= client.Needs ? found.Take(ManyTexts).Select(t => "Text: " + t).ToList() : new List<string>();
         }
 
-        /// <summary>What a class can be named after: "KillAuraHack" and "ModuleKillAura" are also "KillAura".</summary>
+        /// <summary>What a class can be named after: "SomeNameHack" and "ModuleSomeName" are also "SomeName".</summary>
         private static IEnumerable<string> NamesOf(string simpleName)
         {
             string name = simpleName.Substring(simpleName.LastIndexOf('$') + 1);
@@ -1870,8 +2232,7 @@ namespace SSTool.Engine
             foreach (string name in simpleNames.SelectMany(NamesOf))
             {
                 FoldedWord word = FoldedWord.Fold(name);
-                string feature;
-                if (word != null && signatures.Features.TryGetValue(word.Key, out feature)) found.Add(feature);
+                if (word != null) foreach (Sign sign in signatures.Find(SignKind.Feature, word.Key)) found.Add(sign.Value);
             }
             return found.ToList();
         }
@@ -1883,8 +2244,9 @@ namespace SSTool.Engine
             Action<string, string> match = (text, where) =>
             {
                 FoldedWord word = FoldedWord.Fold(text);
-                string feature;
-                if (word == null || !_signatures.Features.TryGetValue(word.Key, out feature)) return;
+                Sign sign = word == null ? null : _signatures.Find(SignKind.Feature, word.Key).FirstOrDefault();
+                if (sign == null) return;
+                string feature = sign.Value;
                 if (!found.ContainsKey(feature)) found[feature] = where;
                 if (word.Disguised) disguised.Add(feature + ": " + where);
             };
@@ -1903,8 +2265,8 @@ namespace SSTool.Engine
         /// <summary>What a mod does in the game. A cheat can encrypt its texts and rename itself, but not the functions of Minecraft.</summary>
         private void CheckGameActions()
         {
-            Func<string, List<string>> where = action => _classes.Where(c => c.GameCalls.Overlaps(_signatures.GameActions[action])).Select(c => c.Path).ToList();
-            List<string> attacks = where("attack"), turns = where("turn"), moves = where("move");
+            Func<SignKind, List<string>> where = action => _classes.Where(c => c.GameCalls.Any(g => _signatures.Has(action, g))).Select(c => c.Path).ToList();
+            List<string> attacks = where(SignKind.Attack), turns = where(SignKind.Turn), moves = where(SignKind.Move);
             if (attacks.Count == 0 || turns.Count + moves.Count == 0) return;
             Func<string, List<string>, IEnumerable<string>> lines = (what, classes) => classes.Take(3).Select(c => what + ": " + c);
             Add(Verdict.Suspicious, Category.Cheat, "Can fight by itself", "Its code attacks and also " + (turns.Count > 0 ? "turns the camera." : "sends made-up movement."),
@@ -1924,8 +2286,10 @@ namespace SSTool.Engine
         private void CheckIdentity()
         {
             string id = _jar.Root.Metadata.Id;
-            List<string> packages;
-            if (!_signatures.RealPackages.TryGetValue(id, out packages) || !_jar.Classes.Any() || _jar.Classes.Any(c => packages.Any(p => Starts(c.Name, p)))) return;
+            Sign real = _signatures.Find(SignKind.Real, id).FirstOrDefault();
+            if (real == null) return;
+            string[] packages = real.Value.Split('\n');
+            if (!_jar.Classes.Any() || _jar.Classes.Any(c => packages.Any(p => Starts(c.Name, p)))) return;
             Add(Verdict.Suspicious, Category.Tampered, "Says it is " + id + ", but isn't", "None of the real mod's code is inside.",
                 new[] { "Expected code in: " + string.Join(", ", packages) }.Concat(_jar.Classes.Take(5).Select(c => "Found class: " + c.Path)));
         }
@@ -1937,7 +2301,7 @@ namespace SSTool.Engine
 
             // Known libraries do this for honest reasons. A cheat could borrow their names, so it's still shown as info.
             List<ClassInfo> loaders = _classes.Where(LoadsCode).ToList();
-            List<ClassInfo> remote = loaders.Where(c => UsesWeb(c) && !_signatures.CodeLibraries.Any(l => Starts(c.Name, l))).ToList();
+            List<ClassInfo> remote = loaders.Where(c => UsesWeb(c) && !_signatures.FindFolders(SignKind.Library, c.Name).Any()).ToList();
             AddIfAny(Verdict.Suspicious, Category.Risky, "Can run code from the internet", "The same class talks to the web and loads new code. This file doesn't show what it loads.", remote.Select(c => c.Path));
             if (remote.Count == 0) AddIfAny(Verdict.Info, Category.Unknown, "Loads code while running", "Some libraries do this too.", loaders.Select(c => c.Path));
 
@@ -1961,27 +2325,6 @@ namespace SSTool.Engine
         {
             return _classes.Where(c => !Starts(c.Name, "com/sun/jna/") && !Starts(c.Name, "org/lwjgl/") && functions.Any(c.Uses)).Select(c => c.Path)
                 .Concat(functions.Where(_programTexts.Contains).Select(f => f + " in a DLL"));
-        }
-
-        /// <summary>The texts that are in one of these files. One pass per file, by the first four letters.</summary>
-        private static HashSet<string> TextsIn(List<byte[]> files, IEnumerable<string> texts)
-        {
-            var found = new HashSet<string>();
-            Dictionary<int, KeyValuePair<string, byte[]>[]> starts = texts.Where(t => t.Length >= 9).Distinct().Select(t => new KeyValuePair<string, byte[]>(t, Encoding.UTF8.GetBytes(t)))
-                .GroupBy(t => BitConverter.ToInt32(t.Value, 0)).ToDictionary(g => g.Key, g => g.ToArray());
-            foreach (byte[] file in files)
-                for (int i = 0; i + 4 <= file.Length; i++)
-                {
-                    KeyValuePair<string, byte[]>[] candidates;
-                    if (!starts.TryGetValue(file[i] | file[i + 1] << 8 | file[i + 2] << 16 | file[i + 3] << 24, out candidates)) continue;
-                    foreach (KeyValuePair<string, byte[]> text in candidates)
-                    {
-                        int k = 4;
-                        while (k < text.Value.Length && i + k < file.Length && file[i + k] == text.Value[k]) k++;
-                        if (k == text.Value.Length) found.Add(text.Key);
-                    }
-                }
-            return found;
         }
 
         private static bool UsesWeb(ClassInfo c) { return c.Uses("java/net/URL") || c.Uses("java/net/http/HttpClient") || c.Uses("java/net/HttpURLConnection"); }
@@ -2042,7 +2385,7 @@ namespace SSTool.Engine
         private void CheckNames()
         {
             AddIfAny(Verdict.Info, Category.Obfuscated, "Marks of an obfuscator", "The code was scrambled with a known tool.",
-                _signatures.Obfuscators.Where(o => _classes.Any(c => Has(c.Name, o) || c.Strings.Any(s => Has(s, o + " obfuscator")))));
+                _signatures.ObfuscatorsIn(_classes.Select(c => c.Name), _classes.SelectMany(c => c.Strings)));
 
             // Per package group, so libraries packed into the same jar don't water it down.
             var lines = new List<string>();
@@ -2240,10 +2583,9 @@ namespace SSTool.Engine
         private void LookForTraces(ScanResult result)
         {
             Dictionary<string, string> places = Places ?? Traces.PlacesOnThisPc(GameFolder());
-            List<ClientSignature> clients = _signatures.Clients.Where(c => c.Traces.Count > 0).ToList();
-            List<Finding> found = clients.Select(c => Traces.Find(c, places)).Where(f => f != null).ToList();
+            List<Finding> found = _signatures.TracesIn(places).Select(c => Traces.Find(c, places)).Where(f => f != null).ToList();
             result.General.AddRange(found);
-            result.Coverage.Add(new Coverage("Leftovers of cheats", true, found.Count + " of " + clients.Count + " known clients left files on this PC"));
+            result.Coverage.Add(new Coverage("Leftovers of cheats", true, found.Count + " of " + _signatures.ClientsWithTraces + " known clients left files on this PC"));
         }
 
         private string GameFolder()
@@ -2344,7 +2686,7 @@ namespace SSTool.Engine
         {
             string game = GameFolder();
             if (game == null) return;
-            foreach (ModSettings known in _signatures.ModSettings.Where(m => m.Id == mod.ModId))
+            foreach (ModSettings known in _signatures.SettingsOf(mod.ModId))
             {
                 string path = Path.Combine(game, "config", known.File);
                 try
@@ -2602,10 +2944,6 @@ namespace SSTool.Engine
 }
 '@
 
-$signatures = @'
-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
-'@
-
 # ---------------------------------------------------------------- Screen
 
 # Three colors, each with one meaning: green is fine, yellow needs a look, red is bad.
@@ -2669,7 +3007,7 @@ function Write-Title {
     if ($live) { Clear-Host }
     Write-Host ''
     Write-Host "  $tool" -ForegroundColor White -NoNewline
-    Write-Host ' 0.20.2' -ForegroundColor DarkGray
+    Write-Host ' 0.21.0' -ForegroundColor DarkGray
 }
 
 # One line inside a card, with the colored edge in front.
@@ -2838,7 +3176,8 @@ function Start-Check($target) {
     else { Write-Field 'Mods folder' $folder }
     Write-Host ''
     $modrinth = if ($Offline) { $null } else { New-Object SSTool.Engine.ModrinthClient }
-    $scan = New-Object SSTool.Engine.ModScan ([SSTool.Engine.SignatureSet]::Open($signatures)), $modrinth, $game, $folder
+    if (-not $script:list) { try { $script:list = [SSTool.Engine.PrintSet]::Download("$Server/mods") } catch { throw $_.Exception.InnerException.Message } }
+    $scan = New-Object SSTool.Engine.ModScan $script:list, $modrinth, $game, $folder
     $task = $scan.Start()
     while (-not $task.IsCompleted) { Write-Progress-Line ($scan.Done / [Math]::Max(1, $scan.Total)) "$($scan.Done)/$($scan.Total)  $($scan.Step)"; Start-Sleep -Milliseconds 80 }
     Clear-Progress

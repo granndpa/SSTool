@@ -29,6 +29,7 @@ It only reads. The service check can turn disabled services back on, and it asks
 
 ## What leaves the PC
 - Hashes, names and versions of mods go to Modrinth.
+- The mod analyzer loads its list from our server and sends nothing about the PC to it. It needs internet for that.
 - When the Cheat scanner asks for a code, it sends the name of the PC to the staff channel.
 
 Yellow means look at it by hand. Never ban on this tool alone.
