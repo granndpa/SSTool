@@ -1,5 +1,5 @@
 <#
-    Mod analyzer 0.20.1, part of SSTool.
+    Mod analyzer 0.20.2, part of SSTool.
     Checks the mods of a running Minecraft game, or of a folder.
 
     It only reads files. It sends file hashes, and the names and versions of mods it does not know, to Modrinth. Nothing else.
@@ -2669,7 +2669,7 @@ function Write-Title {
     if ($live) { Clear-Host }
     Write-Host ''
     Write-Host "  $tool" -ForegroundColor White -NoNewline
-    Write-Host ' 0.20.1' -ForegroundColor DarkGray
+    Write-Host ' 0.20.2' -ForegroundColor DarkGray
 }
 
 # One line inside a card, with the colored edge in front.
