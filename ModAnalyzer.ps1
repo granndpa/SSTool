@@ -1,5 +1,5 @@
 <#
-    Mod analyzer 0.26.0, part of SSTool.
+    Mod analyzer 0.27.0, part of SSTool.
     Checks the mods of a running Minecraft game, or of a folder.
 
     It only reads files. It gets its list from our server and tells it nothing about this PC.
@@ -146,6 +146,15 @@ namespace SSTool.Engine
         private static readonly Regex Webhook = new Regex("(discord(?:app)?\\.com/api/(?:v\\d+/)?webhooks/)[^\\s\"']+", AnyCase);
         private static readonly Regex TelegramBot = new Regex("(api\\.telegram\\.org/bot)[^\\s\"'/]+", AnyCase);
         private static readonly Regex NamedSecret = new Regex("((?:access_?token|refresh_?token|session_?id|client_?secret|password|api_?key)[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',;&]{8,}", AnyCase);
+        // What people type in a command: -Password x, $token = "x", ?key=x, Bearer x, name:x@site, net user name x.
+        private const string SecretName = "(?:pass(?:word|wd|phrase)?|pwd|[a-z_]*token|api_?key|[a-z_]*secret)", Typed = "(\"[^\"]*\"|'[^']*'|[^\\s\"'|;&,)}]+)";
+        private static readonly Regex[] TypedSecrets =
+        {
+            new Regex("((?<=^|\\s)--?" + SecretName + "(?:\\s+|[:=]\\s*))(?![-(|$])" + Typed, AnyCase),
+            new Regex("((?:\\$(?:env:)?|[?&])" + SecretName + "\\s*=\\s*)(?![-(|$])" + Typed, AnyCase),
+            new Regex("(ConvertTo-SecureString\\s+(?:-(?:AsPlainText|Force)\\s+)*(?:-String\\s+)?)(?![-(|$])" + Typed, AnyCase),
+            new Regex("(\\bBearer\\s+)" + Typed, AnyCase), new Regex("(://[^\\s/:@]+:)([^\\s/@]+)(?=@)", AnyCase), new Regex("(\\bnet1?(?:\\.exe)?\\s+user\\s+[^\\s/]+\\s+)(?!/)" + Typed, AnyCase)
+        };
         private static readonly Regex UserFolder = new Regex("([A-Za-z]:[\\\\/]+Users[\\\\/]+)[^\\\\/:*?\"<>|\\r\\n]+", AnyCase);
 
         public static string Mask(string text)
@@ -156,6 +165,7 @@ namespace SSTool.Engine
             text = MicrosoftToken.Replace(text, Hidden);
             text = Webhook.Replace(text, m => m.Groups[1].Value + Hidden);
             text = TelegramBot.Replace(text, m => m.Groups[1].Value + Hidden);
+            foreach (Regex typed in TypedSecrets) text = typed.Replace(text, m => m.Groups[1].Value + Hidden);
             return NamedSecret.Replace(text, m => m.Groups[1].Value + Hidden);
         }
 
@@ -826,6 +836,8 @@ namespace SSTool.Engine
         /// <summary>Known libraries that load code while running.</summary>
         public List<string> CodeLibraries;
         public List<string> Obfuscators;
+        /// <summary>SHA-1 of a known cheat file, counted like Windows does in its own list, to its name.</summary>
+        public Dictionary<string, string> FileHashes;
         /// <summary>Functions of the game a cheat needs, as "class.function", by what they do. They can't be renamed or encrypted.</summary>
         public Dictionary<string, HashSet<string>> GameActions;
 
@@ -836,6 +848,7 @@ namespace SSTool.Engine
             object file = Json.Parse(json);
             var real = (Dictionary<string, object>)Json.Get(file, "realPackages");
             var actions = (Dictionary<string, object>)Json.Get(file, "gameActions");
+            var hashes = Json.Get(file, "fileHashes") as Dictionary<string, object> ?? new Dictionary<string, object>();
             var list = new SignatureSet
             {
                 Version = (int)Json.Get(file, "version"),
@@ -851,6 +864,7 @@ namespace SSTool.Engine
                 RealPackages = real.Keys.ToDictionary(id => id, id => Json.Strings(real, id)),
                 CodeLibraries = Json.Strings(file, "codeLibraries"),
                 Obfuscators = Json.Strings(file, "obfuscators"),
+                FileHashes = hashes.ToDictionary(h => h.Key, h => (string)h.Value, StringComparer.OrdinalIgnoreCase),
                 GameActions = actions.Keys.ToDictionary(a => a, a => new HashSet<string>(Json.Strings(actions, a)))
             };
             list.Index();
@@ -2997,7 +3011,7 @@ function Write-Title {
     if ($live) { Clear-Host }
     Write-Host ''
     Write-Host "  $tool" -ForegroundColor White -NoNewline
-    Write-Host ' 0.26.0' -ForegroundColor DarkGray
+    Write-Host ' 0.27.0' -ForegroundColor DarkGray
 }
 
 # One line inside a card, with the colored edge in front.
