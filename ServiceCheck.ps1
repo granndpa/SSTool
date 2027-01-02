@@ -1,5 +1,5 @@
 <#
-    Service check 0.25.0, part of SSTool.
+    Service check 0.25.1, part of SSTool.
     Credits to praiselilly, the creator of the service checker script (Services.ps1). It looks the same on purpose, the code is our own.
 
     It sends nothing and loads nothing. It only changes something when you choose [1] at the end.
