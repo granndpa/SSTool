@@ -1,5 +1,5 @@
 <#
-    Mod analyzer 0.28.0, part of SSTool.
+    Mod analyzer 0.29.0, part of SSTool.
     Checks the mods of a running Minecraft game, or of a folder.
 
     It only reads files. It gets its list from our server and tells it nothing about this PC.
@@ -517,6 +517,7 @@ namespace SSTool.Engine
         // Marker, name. The first match wins.
         private static readonly string[,] Launchers =
         {
+            { "-Doneclient.discordDetect", OneClient.Name }, // first, its folders can have any name
             { "lunar", "Lunar Client" }, { "feather", "Feather" }, { "badlion", "Badlion" }, { "labymod", "LabyMod" }, { "modrinth", "Modrinth App" },
             { "prismlauncher", "Prism Launcher" }, { "multimc", "MultiMC" }, { "curseforge", "CurseForge" }, { "atlauncher", "ATLauncher" },
             { "gdlauncher", "GDLauncher" }, { "tlauncher", "TLauncher" }, { "launcher.brand=minecraft-launcher", "Minecraft Launcher" },
@@ -1221,6 +1222,28 @@ namespace SSTool.Engine
 namespace SSTool.Engine
 {
     using System;
+    using System.Text.RegularExpressions;
+
+    /// <summary>OneClient keeps the mods of each version in a folder of its own, and always tells the game so in the launch options.</summary>
+    public static class OneClient
+    {
+        public const string Name = "OneClient";
+        private static readonly Regex Option = new Regex(@"^-Dfabric\.modsFolder=(.+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex Folder = new Regex(@"\\Polyfrost\\OneClient\\clusters\\[^\\]+\\mods$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        /// <summary>The option names its own folder for mods. Those mods are checked like all others.</summary>
+        public static bool IsModOption(RunningGame game, string argument)
+        {
+            Match option = Option.Match(argument);
+            string full = game.Launcher == Name && option.Success ? Paths.Full(option.Groups[1].Value, null) : null;
+            return full != null && Folder.IsMatch(full);
+        }
+    }
+}
+
+namespace SSTool.Engine
+{
+    using System;
     using System.Collections.Generic;
     using System.IO;
     using System.Linq;
@@ -1730,6 +1753,8 @@ namespace SSTool.Engine
         public List<string> FolderClasses = new List<string>();
         /// <summary>Everything that could not be read, with the reason.</summary>
         public List<string> Problems = new List<string>();
+        /// <summary>Jars inside that were too big or broken. Their names still say which library it is.</summary>
+        public List<string> UnreadJars = new List<string>();
         public JarLayer Root { get { return Layers[0]; } }
         public IEnumerable<ClassInfo> Classes { get { return Layers.SelectMany(l => l.Classes); } }
     }
@@ -1799,8 +1824,10 @@ namespace SSTool.Engine
             {
                 if (!(e is InvalidDataException || e is IOException || e is NotSupportedException || e is ArgumentException)) throw;
                 _content.Problems.Add(shown + ": can't be read (" + e.Message + ")");
+                if (extension == ".jar") _content.UnreadJars.Add(shown);
                 return;
             }
+            if (data == null && extension == ".jar") _content.UnreadJars.Add(shown);
             if (data == null || data.Length < 4) return;
 
             if (ClassReader.LooksLikeClass(data))
@@ -2716,7 +2743,7 @@ namespace SSTool.Engine
             }
         }
 
-        private static bool IsTrusted(PublishedFile file) { return file.Public && file.Downloads >= ModRules.TrustedDownloads; }
+        public static bool IsTrusted(PublishedFile file) { return file.Public && file.Downloads >= ModRules.TrustedDownloads; }
 
         private void Judge(Opened item, ModrinthAnswer answer, HashSet<string> trusted)
         {
@@ -2825,10 +2852,11 @@ namespace SSTool.Engine
 
         public static List<LoadedMod> MissingFiles(IEnumerable<LoadedMod> loaded, IEnumerable<JarContent> jars)
         {
-            List<JarLayer> layers = jars.SelectMany(j => j.Layers).ToList();
+            List<JarContent> all = jars.ToList();
+            List<JarLayer> layers = all.SelectMany(j => j.Layers).ToList();
             var ids = new HashSet<string>(BuiltInIds.Concat(layers.SelectMany(l => l.Metadata.Ids)));
             // Fabric makes up ids such as "com_typesafe_config" for plain libraries inside a mod.
-            List<string> libraries = layers.Where(l => l.Depth > 0 && l.Metadata.Id.Length == 0).Select(l => Plain(l.Path.Substring(l.Path.LastIndexOf('/') + 1))).ToList();
+            List<string> libraries = layers.Where(l => l.Depth > 0 && l.Metadata.Id.Length == 0).Select(l => l.Path).Concat(all.SelectMany(j => j.UnreadJars)).Select(p => Plain(p.Substring(p.LastIndexOf('/') + 1))).ToList();
             return loaded.Where(m => !ids.Contains(m.Id) && !(m.Id.Contains("_") && libraries.Any(l => IsLibrary(m.Id, l)))).ToList();
         }
 
@@ -3077,7 +3105,7 @@ function Write-Title {
     if ($live) { Clear-Host }
     Write-Host ''
     Write-Host "  $tool" -ForegroundColor White -NoNewline
-    Write-Host ' 0.28.0' -ForegroundColor DarkGray
+    Write-Host ' 0.29.0' -ForegroundColor DarkGray
 }
 
 # One line inside a card, with the colored edge in front.
