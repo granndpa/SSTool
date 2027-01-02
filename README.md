@@ -31,7 +31,7 @@ It only reads. The service check can turn disabled services back on, and it asks
 - Hashes, names and versions of mods go to Modrinth.
 - The Mod analyzer and the Jar parser load their list from our server and send nothing about the PC to it. They need internet for that.
 - When the Cheat scanner asks staff to accept the scan, it sends the name of the PC and the Minecraft names of the running games to the staff channel.
-- After the scan, staff gets the Minecraft name and UUID, the result and the full report: everything the result screen shows. That includes file names and paths, started programs, other Minecraft and Discord accounts and visits to cheat websites. The files themselves, login tokens and the Windows user name in paths are never sent. Staff can look it up later. It is deleted after 90 days. Ask staff if you want yours deleted sooner.
+- After the scan, staff gets the Minecraft name and UUID, the result and the full report: everything the result screen shows. That includes file names and paths, started programs, other Minecraft and Discord accounts and visits to cheat websites. The files themselves, login tokens and the Windows user name in paths are never sent. Staff can look it up later, also which Minecraft and Discord accounts were used on the same PC. It is deleted after 90 days. Ask staff if you want yours deleted sooner.
 
 Yellow means look at it by hand. Never ban on this tool alone.
 
