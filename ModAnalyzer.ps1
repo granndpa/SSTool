@@ -1,5 +1,5 @@
 <#
-    Mod analyzer 0.27.0, part of SSTool.
+    Mod analyzer 0.28.0, part of SSTool.
     Checks the mods of a running Minecraft game, or of a folder.
 
     It only reads files. It gets its list from our server and tells it nothing about this PC.
@@ -1151,6 +1151,69 @@ namespace SSTool.Engine
                     }
                 }
             return found;
+        }
+    }
+}
+
+namespace SSTool.Engine
+{
+    using System;
+    using System.Collections.Generic;
+    using System.IO;
+    using System.Linq;
+    using System.Text.RegularExpressions;
+
+    /// <summary>
+    /// Lunar Client keeps its libraries and the mods in a folder of its own, and tells the game so in the launch options.
+    /// Only that is normal. Everything in there is still searched for cheats.
+    /// </summary>
+    public static class Lunar
+    {
+        public const string Name = "Lunar Client";
+        private static readonly Regex Folder = new Regex(@"(?:^|[=@;])([A-Z]:\\(?:[^\\;=@<>|*?""]+\\)*?\.lunarclient)\\", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        /// <summary>The folder .lunarclient this game was started from. Null for every other launcher.</summary>
+        public static string HomeOf(RunningGame game)
+        {
+            if (game.Launcher != Name || game.Command == null) return null;
+            return game.Command.Arguments.Select(a => Folder.Match(a.Replace('/', '\\'))).Where(m => m.Success).Select(m => m.Groups[1].Value).FirstOrDefault();
+        }
+
+        /// <summary>Its libraries. Not what lies in the wrong place, and not what was put there while the game ran.</summary>
+        public static List<string> Libraries(RunningGame game)
+        {
+            string home = HomeOf(game), folder = home == null ? null : Path.Combine(home, "shared", "libraries");
+            if (folder == null || !Directory.Exists(folder)) return new List<string>();
+            return Directory.EnumerateFiles(folder, "*.jar", SearchOption.AllDirectories).Where(f => IsInPlace(f.Substring(folder.Length + 1)) && File.GetCreationTime(f) < game.Started && File.GetLastWriteTime(f) < game.Started).ToList();
+        }
+
+        /// <summary>group\name\version\name-version.jar, like every launcher keeps them.</summary>
+        private static bool IsInPlace(string path)
+        {
+            string[] parts = path.Split('\\');
+            return parts.Length >= 4 && parts[parts.Length - 1].StartsWith(parts[parts.Length - 3] + "-" + parts[parts.Length - 2], StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The option only names Lunar's own folders for mods, and so does the list it points to. Those mods are checked like all others.</summary>
+        public static bool IsModOption(RunningGame game, string argument)
+        {
+            string home = HomeOf(game);
+            Match option = Regex.Match(argument, @"^-Dfabric\.(modsFolder|addMods)=(.+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            return home != null && option.Success && option.Groups[2].Value.Split(';').All(p => IsModFolder(home, p.Trim().TrimStart('@')))
+                && (option.Groups[1].Value.Equals("modsFolder", StringComparison.OrdinalIgnoreCase) || Foreign(game).Count == 0);
+        }
+
+        /// <summary>Mods from the launch options that aren't in Lunar's own folders.</summary>
+        public static List<string> Foreign(RunningGame game)
+        {
+            string home = HomeOf(game);
+            return game.ExtraMods.Where(m => home == null || !IsModFolder(home, m)).ToList();
+        }
+
+        private static bool IsModFolder(string home, string path)
+        {
+            string full = Paths.Full(path, null);
+            return full != null && new[] { @"\profiles\", @"\shared\standalone-mods\" }.Any(f => full.StartsWith(home + f, StringComparison.OrdinalIgnoreCase));
         }
     }
 }
@@ -2342,7 +2405,9 @@ namespace SSTool.Engine
         private void CheckStructure()
         {
             Func<JarLayer, IEnumerable<string>> agent = l => AgentKeys.Where(l.Manifest.ContainsKey).Select(k => l.Shown("META-INF/MANIFEST.MF") + ": " + k + " = " + l.Manifest[k]);
-            AddIfAny(Verdict.Suspicious, Category.Risky, "This mod is also a Java agent", "An agent can change any code in the game. Normal mods don't need that.", _layers.Where(l => l.Depth == 0).SelectMany(agent));
+            // A part of Kotlin has one for its own debugger. Many mods bring it along, and Fabric unpacks it.
+            bool kotlin = AgentKeys.Where(_jar.Root.Manifest.ContainsKey).All(k => _jar.Root.Manifest[k] == "kotlinx.coroutines.debug.internal.AgentPremain") && _jar.Classes.All(c => Starts(c.Name, "kotlinx/coroutines/") || Starts(c.Name, "_COROUTINE/") || c.Name == "kotlin/coroutines/jvm/internal/DebugProbesKt" || c.Name == "module-info" || c.Name.EndsWith("/module-info", StringComparison.Ordinal));
+            if (!kotlin) AddIfAny(Verdict.Suspicious, Category.Risky, "This mod is also a Java agent", "An agent can change any code in the game. Normal mods don't need that.", _layers.Where(l => l.Depth == 0).SelectMany(agent));
             AddIfAny(Verdict.Info, Category.Unknown, "A library inside can work as a Java agent", "Normal for some libraries, such as Kotlin's.", _layers.Where(l => l.Depth > 0).SelectMany(agent));
 
             AddIfAny(Verdict.Suspicious, Category.Tampered, "Files dressed up as folders", "Java can load them, but zip programs show an empty folder.", _jar.FolderClasses);
@@ -2718,7 +2783,8 @@ namespace SSTool.Engine
             List<string> unknown = agents.Except(known).ToList();
             if (known.Count > 0) result.General.Add(new Finding(Verdict.Info, "Launcher's own Java agent", "Normal for the Modrinth App. Check the path if in doubt.", known));
             if (unknown.Count > 0) result.General.Add(new Finding(Verdict.Suspicious, "Extra code loaded by the start options", "This can change any code in the game. Some launchers do it too, so check the file.", unknown));
-            if (_game.ExtraMods.Count > 0) result.General.Add(new Finding(Verdict.Suspicious, "Mods loaded from outside the mods folder", "The start options add these.", _game.ExtraMods));
+            List<string> foreign = Lunar.Foreign(_game);
+            if (foreign.Count > 0) result.General.Add(new Finding(Verdict.Suspicious, "Mods loaded from outside the mods folder", "The start options add these.", foreign));
 
             var variables = new List<string>();
             foreach (string name in new[] { "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS" })
@@ -3011,7 +3077,7 @@ function Write-Title {
     if ($live) { Clear-Host }
     Write-Host ''
     Write-Host "  $tool" -ForegroundColor White -NoNewline
-    Write-Host ' 0.27.0' -ForegroundColor DarkGray
+    Write-Host ' 0.28.0' -ForegroundColor DarkGray
 }
 
 # One line inside a card, with the colored edge in front.
