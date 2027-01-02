@@ -1,5 +1,5 @@
 <#
-    Mod analyzer 0.24.0, part of SSTool.
+    Mod analyzer 0.24.1, part of SSTool.
     Checks the mods of a running Minecraft game, or of a folder.
 
     It only reads files. It gets its list from our server and tells it nothing about this PC.
@@ -2997,7 +2997,7 @@ function Write-Title {
     if ($live) { Clear-Host }
     Write-Host ''
     Write-Host "  $tool" -ForegroundColor White -NoNewline
-    Write-Host ' 0.24.0' -ForegroundColor DarkGray
+    Write-Host ' 0.24.1' -ForegroundColor DarkGray
 }
 
 # One line inside a card, with the colored edge in front.
